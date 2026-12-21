@@ -143,9 +143,77 @@ def test_prior_year_and_range_periods_normalize_to_jan():
     assert normalize_effective_period("202604", 2026) == ("202604", 2026, 4, False, False)
 
 
+def test_resign_split_with_hold_deducts_hold_from_contract_cap():
+    # Case 1: totalIncome > contractFee with HOLD > 0 (e.g. contract=4M, hold=800k, total=4,136,170)
+    # Row 1 (09/2026) = 4,000,000 - 800,000 = 3,200,000
+    # Row 2 (10/2026) = 4,136,170 - 3,200,000 = 936,170
+    # Later release of 800k in 11/2026 brings 09/2026 total back to 4,000,000 (not exceeding contractFee)
+    rows = [
+        _row(
+            _id="s1",
+            emp="43543",
+            period="202609",
+            days=29.0,
+            contract=4000000,
+            workday=4936170,
+            hold=800000,
+            total=4136170,
+            source_row=1,
+        ),
+        _row(
+            _id="s2",
+            emp="43543",
+            period="202611",
+            days=20.0,
+            contract=4000000,
+            workday=4000000,
+            release=800000,
+            total=4800000,
+            source_row=2,
+        ),
+    ]
+    splits, ledger, _ = run_split_engine(rows, 2026, STD_DAYS)
+    s1 = [s for s in splits if s["sourceFeeId"] == "s1"]
+    assert len(s1) == 2
+    assert s1[0]["splitType"] == SPLIT_TYPE_RESIGN_CURRENT
+    assert s1[0]["targetPeriod"] == "202609"
+    assert s1[0]["totalIncome"] == 3200000
+    assert s1[1]["splitType"] == SPLIT_TYPE_RESIGN_NEXT
+    assert s1[1]["targetPeriod"] == "202610"
+    assert s1[1]["totalIncome"] == 936170
+    assert sum(s["totalIncome"] for s in s1) == 4136170
+
+    # Verify total 09/2026 income after 11/2026 release equals contractFee (4,000,000)
+    sep_total = sum(s["totalIncome"] for s in splits if s["targetPeriod"] == "202609")
+    assert sep_total == 4000000
+    assert ledger[0]["status"] == "RELEASED"
+
+    # Case 2: totalIncome < contractFee (3.6M < 4M) but > (contractFee - holdKpi) (3.6M > 3.2M)
+    rows2 = [
+        _row(
+            _id="s3",
+            emp="43544",
+            period="202609",
+            days=26.0,
+            contract=4000000,
+            workday=4400000,
+            hold=800000,
+            total=3600000,
+            source_row=1,
+        )
+    ]
+    splits2, _, _ = run_split_engine(rows2, 2026, STD_DAYS)
+    assert len(splits2) == 2
+    assert splits2[0]["targetPeriod"] == "202609"
+    assert splits2[0]["totalIncome"] == 3200000
+    assert splits2[1]["targetPeriod"] == "202610"
+    assert splits2[1]["totalIncome"] == 400000
+
+
 if __name__ == "__main__":
     test_jan_skips_hold_release_but_records_hold_and_splits_resign()
     test_fifo_release_across_months_and_prior_year_overflow_to_jan()
     test_release_priority_before_resign_split()
     test_prior_year_and_range_periods_normalize_to_jan()
+    test_resign_split_with_hold_deducts_hold_from_contract_cap()
     print("ALL SPLITTER TESTS PASSED!")

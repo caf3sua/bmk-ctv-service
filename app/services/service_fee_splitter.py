@@ -326,13 +326,14 @@ def run_split_engine(
                 stats["releaseSplitRows"] += 1
                 stats["priorYearReleasedToJanCount"] += 1
 
-        # Step 3: Check resignation split (actualWorkdays > standardWorkdays[month] AND remaining_income > contractFee)
+        # Step 3: Check resignation split (actualWorkdays > standardWorkdays[month] AND remaining_income > (contractFee - holdKpi))
         std_days = standard_workdays.get(str(eff_month))
+        cap_current = max(0.0, contract_fee - max(0.0, hold_kpi))
         is_resign_split = (
             std_days is not None
             and std_days > 0
             and actual_days > float(std_days)
-            and remaining_income > contract_fee
+            and remaining_income > cap_current
             and contract_fee > 0
         )
 
@@ -344,9 +345,9 @@ def run_split_engine(
             result_for_src.append(main_row)
             main_idx = 0
         elif is_resign_split:
-            # Main row stays in current period with contractFee
+            # Main row stays in current period with (contractFee - holdKpi) so later HOLD release won't exceed contractFee
             curr_row = _base_split_row(src, eff_period, SPLIT_TYPE_RESIGN_CURRENT, True)
-            curr_row["totalIncome"] = round(contract_fee)
+            curr_row["totalIncome"] = round(cap_current)
             if release_children:
                 curr_row["releaseKpi"] = max(0.0, round(remaining_release_kpi))
 
@@ -357,7 +358,7 @@ def run_split_engine(
             next_row["workdayFee"] = 0.0
             next_row["taxableAdjustment"] = 0.0
             next_row["companyInsurance"] = 0.0
-            next_row["totalIncome"] = round(remaining_income - contract_fee)
+            next_row["totalIncome"] = round(remaining_income - cap_current)
 
             result_for_src.append(curr_row)
             result_for_src.append(next_row)
