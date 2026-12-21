@@ -1,11 +1,12 @@
 import math
 import re
+import uuid
 from collections import defaultdict
 from copy import copy
 from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from bson import ObjectId
@@ -16,8 +17,10 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from pymongo import UpdateOne
 
 from app.core.activity_log import record_activity
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.logging import get_logger
+from app.core.s3 import get_s3_client, upload_to_s3
 from app.core.security import get_current_admin_user, get_current_user
 from app.models.service_fee import (
     HoldTrackingResponse,
@@ -44,6 +47,17 @@ STANDARD_WORKDAYS_COLLECTION = "bmk_ctv_standard_workdays"
 SERVICE_FEES_COLLECTION = "bmk_ctv_service_fees"
 SERVICE_FEE_SPLITS_COLLECTION = "bmk_ctv_service_fee_splits"
 SERVICE_FEE_HOLDS_COLLECTION = "bmk_ctv_service_fee_holds"
+SERVICE_FEE_HISTORY_COLLECTION = "bmk_ctv_service_fee_history"
+
+SERVICE_FEE_ACTION_LABELS = {
+    "IMPORT": "Import Excel phí dịch vụ",
+    "DELETE": "Xóa dữ liệu phí dịch vụ",
+    "EXPORT": "Export Excel phí dịch vụ",
+    "EXPORT_HOLD_TRACKING": "Export Theo dõi Hoàn & Hold",
+    "UPDATE_STANDARD_WORKDAYS": "Cập nhật ngày công chuẩn",
+    "IMPORT_STANDARD_WORKDAYS": "Import ngày công chuẩn",
+    "SPLIT": "Chạy tách chi phí",
+}
 
 EXPORT_TEMPLATE_PATH = Path(__file__).resolve().parent.parent.parent / "templates" / "template_phi_dich_vu.xlsx"
 
@@ -54,6 +68,62 @@ def _now() -> str:
 
 def _actor_name(user: dict) -> str:
     return user.get("name") or user.get("fullName") or user.get("username", "System")
+
+
+def _store_import_file_to_s3(
+    content: bytes,
+    year: int,
+    category: str,
+    filename: str,
+) -> Tuple[str, str, Optional[str]]:
+    """Upload imported Excel bytes to S3/MinIO for audit trace. Returns (s3_key, s3_bucket, error)."""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "import.xlsx")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    s3_key = f"service-fees/{category}/{year}/{ts}_{uuid.uuid4().hex[:8]}_{safe_name}"
+    s3_bucket = settings.S3_BUCKET
+    try:
+        upload_to_s3(content, s3_key)
+        return s3_key, s3_bucket, None
+    except Exception as e:
+        logger.warning(f"Không thể lưu file import phí dịch vụ lên S3 ({s3_key}): {e}")
+        return "", s3_bucket, str(e)
+
+
+async def _record_service_fee_history(
+    db,
+    *,
+    action: str,
+    status_val: str,
+    year: int,
+    user: dict,
+    message: str,
+    warnings: Optional[List[str]] = None,
+    error_detail: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
+    filename: Optional[str] = None,
+    s3_key: Optional[str] = None,
+    s3_bucket: Optional[str] = None,
+) -> None:
+    doc = {
+        "action": action,
+        "actionLabel": SERVICE_FEE_ACTION_LABELS.get(action, action),
+        "status": status_val,
+        "year": year,
+        "message": message,
+        "warnings": warnings or [],
+        "errorDetail": error_detail,
+        "details": details or {},
+        "filename": filename or "",
+        "s3Key": s3_key or "",
+        "s3Bucket": s3_bucket or "",
+        "actorName": _actor_name(user),
+        "username": user.get("username", ""),
+        "createdAt": _now(),
+    }
+    try:
+        await db[SERVICE_FEE_HISTORY_COLLECTION].insert_one(doc)
+    except Exception as e:
+        logger.error(f"Lỗi ghi lịch sử thay đổi phí dịch vụ: {e}")
 
 
 def _parse_str(val: Any) -> str:
@@ -219,9 +289,19 @@ async def update_standard_workdays(
         else:
             fval = float(val)
             if fval <= 0 or fval > 31:
+                err_msg = f"Ngày công chuẩn tháng {m} phải nằm trong khoảng (0, 31]"
+                await _record_service_fee_history(
+                    db,
+                    action="UPDATE_STANDARD_WORKDAYS",
+                    status_val="fail",
+                    year=year,
+                    user=current_user,
+                    message=err_msg,
+                    error_detail=err_msg,
+                )
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Ngày công chuẩn tháng {m} phải nằm trong khoảng (0, 31]",
+                    detail=err_msg,
                 )
             months[key] = round(fval, 2)
 
@@ -233,6 +313,15 @@ async def update_standard_workdays(
         upsert=True,
     )
     await _recompute_splits_and_holds(db, year)
+    await _record_service_fee_history(
+        db,
+        action="UPDATE_STANDARD_WORKDAYS",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=f"Cập nhật ngày công chuẩn năm {year}",
+        details={"months": months},
+    )
     await record_activity(
         db,
         action="UPDATE_STANDARD_WORKDAYS",
@@ -252,13 +341,41 @@ async def import_standard_workdays(
     current_user: dict = Depends(get_current_admin_user),
 ):
     if not file.filename or not file.filename.lower().endswith((".xlsx", ".xlsm")):
-        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file Excel (.xlsx)")
+        err_msg = "Chỉ hỗ trợ file Excel (.xlsx)"
+        await _record_service_fee_history(
+            db,
+            action="IMPORT_STANDARD_WORKDAYS",
+            status_val="fail",
+            year=year,
+            user=current_user,
+            message=err_msg,
+            error_detail=err_msg,
+            filename=file.filename,
+        )
+        raise HTTPException(status_code=400, detail=err_msg)
 
     content = await file.read()
+    s3_key, s3_bucket, s3_err = _store_import_file_to_s3(
+        content, year, "standard-workdays", file.filename
+    )
     try:
         wb = load_workbook(BytesIO(content), data_only=True, read_only=True)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Không đọc được file Excel: {e}")
+        err_msg = f"Không đọc được file Excel: {e}"
+        await _record_service_fee_history(
+            db,
+            action="IMPORT_STANDARD_WORKDAYS",
+            status_val="fail",
+            year=year,
+            user=current_user,
+            message=err_msg,
+            error_detail=str(e),
+            details={"s3Error": s3_err} if s3_err else {},
+            filename=file.filename,
+            s3_key=s3_key,
+            s3_bucket=s3_bucket,
+        )
+        raise HTTPException(status_code=400, detail=err_msg)
 
     ws = wb.active
     months = _default_months()
@@ -287,6 +404,19 @@ async def import_standard_workdays(
         upsert=True,
     )
     await _recompute_splits_and_holds(db, year)
+    await _record_service_fee_history(
+        db,
+        action="IMPORT_STANDARD_WORKDAYS",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=f"Import ngày công chuẩn năm {year} từ file {file.filename}",
+        warnings=[f"Lưu file S3 thất bại: {s3_err}"] if s3_err else [],
+        details={"months": months},
+        filename=file.filename,
+        s3_key=s3_key,
+        s3_bucket=s3_bucket,
+    )
     await record_activity(
         db,
         action="IMPORT_STANDARD_WORKDAYS",
@@ -311,13 +441,41 @@ async def import_service_fees(
     current_user: dict = Depends(get_current_user),
 ):
     if not file.filename or not file.filename.lower().endswith((".xlsx", ".xlsm")):
-        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file Excel (.xlsx)")
+        err_msg = "Chỉ hỗ trợ file Excel (.xlsx)"
+        await _record_service_fee_history(
+            db,
+            action="IMPORT",
+            status_val="fail",
+            year=year,
+            user=current_user,
+            message=err_msg,
+            error_detail=err_msg,
+            filename=file.filename,
+        )
+        raise HTTPException(status_code=400, detail=err_msg)
 
     content = await file.read()
+    s3_key, s3_bucket, s3_err = _store_import_file_to_s3(
+        content, year, "imports", file.filename
+    )
     try:
         wb = load_workbook(BytesIO(content), data_only=True, read_only=True)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Không đọc được file Excel: {e}")
+        err_msg = f"Không đọc được file Excel: {e}"
+        await _record_service_fee_history(
+            db,
+            action="IMPORT",
+            status_val="fail",
+            year=year,
+            user=current_user,
+            message=err_msg,
+            error_detail=str(e),
+            details={"s3Error": s3_err} if s3_err else {},
+            filename=file.filename,
+            s3_key=s3_key,
+            s3_bucket=s3_bucket,
+        )
+        raise HTTPException(status_code=400, detail=err_msg)
 
     ws = wb["TH"] if "TH" in wb.sheetnames else wb.active
     now_iso = _now()
@@ -348,6 +506,7 @@ async def import_service_fees(
 
         total_rows += 1
         raw_period = _parse_str(row[26]) or f"{year}01"
+        payment_date = _parse_date(row[27]) if len(row) > 27 else None
         eff_period, eff_year, eff_month, is_prior, is_range = normalize_effective_period(
             raw_period, year
         )
@@ -356,12 +515,12 @@ async def import_service_fees(
         if is_range:
             range_period_count += 1
 
-        key = (year, emp_code, raw_period)
+        key = (year, emp_code, payment_date)
         if key in seen_keys:
             duplicate_in_file += 1
             if len(warnings) < 20:
                 warnings.append(
-                    f"Dòng {row_idx}: Trùng (MNV={emp_code}, Kỳ={raw_period}) trong file — sẽ ghi đè bản ghi trước"
+                    f"Dòng {row_idx}: Trùng (MNV={emp_code}, Ngày BMK TT={payment_date or 'trống'}) trong file — sẽ ghi đè bản ghi trước"
                 )
         seen_keys.add(key)
         periods_affected.add(raw_period)
@@ -418,7 +577,7 @@ async def import_service_fees(
             "effectivePeriod": eff_period,
             "periodYear": eff_year,
             "periodMonth": eff_month,
-            "paymentDate": _parse_date(row[27]) if len(row) > 27 else None,
+            "paymentDate": payment_date,
             "paymentContent": _parse_str(row[28]) if len(row) > 28 else "",
             "checkDiff": check_diff,
             "rawClassification": raw_class,
@@ -431,7 +590,7 @@ async def import_service_fees(
 
         ops.append(
             UpdateOne(
-                {"year": year, "employeeCode": emp_code, "payrollPeriod": raw_period},
+                {"year": year, "employeeCode": emp_code, "paymentDate": payment_date},
                 {"$set": doc, "$setOnInsert": {"createdAt": now_iso, "createdBy": actor}},
                 upsert=True,
             )
@@ -455,6 +614,33 @@ async def import_service_fees(
         f"{split_stats['totalSplitRows']} dòng sau tách)"
         if split_stats
         else ""
+    )
+
+    all_warnings = list(warnings)
+    if s3_err:
+        all_warnings.append(f"Lưu file S3 thất bại: {s3_err}")
+
+    await _record_service_fee_history(
+        db,
+        action="IMPORT",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=f"Đã import {total_rows} dòng (thêm mới {inserted}, ghi đè {updated}){sync_note}.",
+        warnings=all_warnings,
+        details={
+            "totalRows": total_rows,
+            "insertedCount": inserted,
+            "updatedCount": updated,
+            "skippedCount": skipped_count,
+            "duplicateInFileCount": duplicate_in_file,
+            "priorYearCount": prior_year_count,
+            "rangePeriodCount": range_period_count,
+            "periodsAffected": sorted(periods_affected),
+        },
+        filename=file.filename,
+        s3_key=s3_key,
+        s3_bucket=s3_bucket,
     )
 
     await record_activity(
@@ -489,12 +675,15 @@ async def import_service_fees(
 async def get_service_fee_stats(
     year: int = Query(..., ge=2000, le=2100),
     period: Optional[str] = Query(None),
+    paymentDate: Optional[str] = Query(None),
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     query: Dict[str, Any] = {"year": year}
     if period:
         query["$or"] = [{"payrollPeriod": period}, {"effectivePeriod": period}]
+    if paymentDate:
+        query["paymentDate"] = paymentDate.strip()
 
     pipeline = [
         {"$match": query},
@@ -529,6 +718,8 @@ async def get_service_fee_stats(
     split_query: Dict[str, Any] = {"year": year}
     if period:
         split_query["targetPeriod"] = period
+    if paymentDate:
+        split_query["paymentDate"] = paymentDate.strip()
     split_total = await db[SERVICE_FEE_SPLITS_COLLECTION].count_documents(split_query)
     release_split_count = await db[SERVICE_FEE_SPLITS_COLLECTION].count_documents(
         {
@@ -573,6 +764,18 @@ async def run_service_fee_split(
         )
 
     actor = _actor_name(current_user)
+    await _record_service_fee_history(
+        db,
+        action="SPLIT",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=(
+            f"Tách chi phí năm {year}: {stats['totalSourceRows']} dòng gốc → "
+            f"{stats['totalSplitRows']} dòng sau tách."
+        ),
+        details=stats,
+    )
     await record_activity(
         db,
         action="RUN_SERVICE_FEE_SPLIT",
@@ -614,6 +817,22 @@ async def delete_service_fees_by_year(
     del_holds = await db[SERVICE_FEE_HOLDS_COLLECTION].delete_many({"year": year})
 
     actor = _actor_name(current_user)
+    await _record_service_fee_history(
+        db,
+        action="DELETE",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=(
+            f"Đã xóa dữ liệu năm {year}: {del_fees.deleted_count} dòng gốc, "
+            f"{del_splits.deleted_count} dòng tách, {del_holds.deleted_count} bản ghi HOLD."
+        ),
+        details={
+            "deletedFees": del_fees.deleted_count,
+            "deletedSplits": del_splits.deleted_count,
+            "deletedHolds": del_holds.deleted_count,
+        },
+    )
     await record_activity(
         db,
         action="DELETE_SERVICE_FEES",
@@ -647,6 +866,7 @@ async def list_service_fee_splits(
     originalPeriod: Optional[str] = Query(None),
     splitType: Optional[str] = Query(None),
     onlySplit: bool = Query(False),
+    paymentDate: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=200),
@@ -662,6 +882,8 @@ async def list_service_fee_splits(
         query["splitType"] = splitType
     if onlySplit:
         query["isSplit"] = True
+    if paymentDate:
+        query["paymentDate"] = paymentDate.strip()
     if search:
         s = search.strip()
         query["$or"] = [
@@ -676,7 +898,7 @@ async def list_service_fee_splits(
     cursor = (
         db[SERVICE_FEE_SPLITS_COLLECTION]
         .find(query)
-        .sort([("targetPeriod", 1), ("employeeCode", 1), ("splitIndex", 1)])
+        .sort([("employeeCode", 1), ("paymentDate", -1), ("targetPeriod", 1), ("splitIndex", 1)])
         .skip(skip)
         .limit(pageSize)
     )
@@ -690,6 +912,7 @@ async def list_service_fee_splits(
 async def export_service_fees(
     year: int = Query(..., ge=2000, le=2100),
     period: Optional[str] = Query(None),
+    paymentDate: Optional[str] = Query(None),
     mode: str = Query("split", pattern="^(split|raw)$"),
     db=Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -712,16 +935,20 @@ async def export_service_fees(
         query: Dict[str, Any] = {"year": year}
         if period:
             query["targetPeriod"] = period
+        if paymentDate:
+            query["paymentDate"] = paymentDate.strip()
         rows = (
             await db[SERVICE_FEE_SPLITS_COLLECTION]
             .find(query)
-            .sort([("targetPeriod", 1), ("employeeCode", 1), ("splitIndex", 1)])
+            .sort([("employeeCode", 1), ("paymentDate", -1), ("targetPeriod", 1), ("splitIndex", 1)])
             .to_list(length=None)
         )
     else:
         query = {"year": year}
         if period:
             query["$or"] = [{"payrollPeriod": period}, {"effectivePeriod": period}]
+        if paymentDate:
+            query["paymentDate"] = paymentDate.strip()
         rows = (
             await db[SERVICE_FEES_COLLECTION]
             .find(query)
@@ -804,6 +1031,24 @@ async def export_service_fees(
     wb.save(buf)
     buf.seek(0)
     filename = f"phi_dich_vu_ctv_{year}_{mode}{'_' + period if period else ''}.xlsx"
+    await _record_service_fee_history(
+        db,
+        action="EXPORT",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=(
+            f"Export Excel ({'sau tách' if mode == 'split' else 'dữ liệu gốc'}) năm {year}: "
+            f"{len(rows)} dòng."
+        ),
+        details={
+            "mode": mode,
+            "period": period or "",
+            "paymentDate": paymentDate or "",
+            "rowCount": len(rows),
+        },
+        filename=filename,
+    )
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1032,6 +1277,16 @@ async def export_hold_tracking(
     wb.save(buf)
     buf.seek(0)
     filename = f"theo_doi_hold_hoan_ctv_{year}.xlsx"
+    await _record_service_fee_history(
+        db,
+        action="EXPORT_HOLD_TRACKING",
+        status_val="success",
+        year=year,
+        user=current_user,
+        message=f"Export Theo dõi Hoàn & Hold năm {year}: {len(rows)} CTV.",
+        details={"onlyWithActivity": onlyWithActivity, "rowCount": len(rows)},
+        filename=filename,
+    )
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1052,6 +1307,27 @@ async def get_employee_hold_detail(
         .sort("holdPeriod", 1)
         .to_list(length=None)
     )
+    # Fallback-enrich paymentDate from source fees if missing in older ledger records
+    missing_ids = set()
+    for h in holds:
+        if not h.get("paymentDate") and h.get("sourceFeeId") and ObjectId.is_valid(str(h["sourceFeeId"])):
+            missing_ids.add(ObjectId(str(h["sourceFeeId"])))
+        for a in h.get("allocations") or []:
+            if not a.get("paymentDate") and a.get("sourceFeeId") and ObjectId.is_valid(str(a["sourceFeeId"])):
+                missing_ids.add(ObjectId(str(a["sourceFeeId"])))
+    if missing_ids:
+        pdate_map: Dict[str, Optional[str]] = {}
+        async for sf in db[SERVICE_FEES_COLLECTION].find(
+            {"_id": {"$in": list(missing_ids)}}, {"paymentDate": 1}
+        ):
+            pdate_map[str(sf["_id"])] = sf.get("paymentDate")
+        for h in holds:
+            if not h.get("paymentDate") and h.get("sourceFeeId"):
+                h["paymentDate"] = pdate_map.get(str(h["sourceFeeId"]))
+            for a in h.get("allocations") or []:
+                if not a.get("paymentDate") and a.get("sourceFeeId"):
+                    a["paymentDate"] = pdate_map.get(str(a["sourceFeeId"]))
+
     splits = (
         await db[SERVICE_FEE_SPLITS_COLLECTION]
         .find({"year": year, "employeeCode": employee_code})
@@ -1067,6 +1343,100 @@ async def get_employee_hold_detail(
 
 
 # ---------------------------------------------------------------------------
+# Change History & Audit Trace
+# ---------------------------------------------------------------------------
+
+
+@router.get("/history", response_model=PaginatedServiceFeeResponse)
+async def list_service_fee_history(
+    year: Optional[int] = Query(None, ge=2000, le=2100),
+    action: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    search: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=200),
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    query: Dict[str, Any] = {}
+    if year is not None:
+        query["year"] = year
+    if action:
+        query["action"] = action
+    if status_filter:
+        query["status"] = status_filter
+    if search:
+        s = search.strip()
+        query["$or"] = [
+            {"filename": {"$regex": re.escape(s), "$options": "i"}},
+            {"actorName": {"$regex": re.escape(s), "$options": "i"}},
+            {"username": {"$regex": re.escape(s), "$options": "i"}},
+            {"message": {"$regex": re.escape(s), "$options": "i"}},
+        ]
+
+    total = await db[SERVICE_FEE_HISTORY_COLLECTION].count_documents(query)
+    total_pages = max(1, math.ceil(total / pageSize))
+    skip = (page - 1) * pageSize
+    cursor = (
+        db[SERVICE_FEE_HISTORY_COLLECTION]
+        .find(query)
+        .sort("createdAt", -1)
+        .skip(skip)
+        .limit(pageSize)
+    )
+    items = [_serialize_doc(d) async for d in cursor]
+    return PaginatedServiceFeeResponse(
+        items=items, total=total, page=page, pageSize=pageSize, totalPages=total_pages
+    )
+
+
+@router.get("/history/{history_id}/download")
+async def download_service_fee_history_file(
+    history_id: str,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    if not ObjectId.is_valid(history_id):
+        raise HTTPException(status_code=400, detail="Mã lịch sử không hợp lệ")
+
+    doc = await db[SERVICE_FEE_HISTORY_COLLECTION].find_one({"_id": ObjectId(history_id)})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi lịch sử")
+
+    s3_key = doc.get("s3Key")
+    s3_bucket = doc.get("s3Bucket") or settings.S3_BUCKET
+    filename = doc.get("filename") or "import.xlsx"
+
+    if not s3_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Bản ghi này không có file lưu trữ để tải xuống",
+        )
+
+    try:
+        s3 = get_s3_client()
+        response = s3.get_object(Bucket=s3_bucket, Key=s3_key)
+
+        def iter_chunks():
+            for chunk in response["Body"].iter_chunks(chunk_size=1024 * 1024):
+                yield chunk
+
+        return StreamingResponse(
+            iter_chunks(),
+            media_type=response.get("ContentType", "application/octet-stream"),
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
+            },
+        )
+    except Exception as e:
+        logger.error(f"Lỗi khi tải file lịch sử phí dịch vụ ID={history_id}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="Không thể tải file từ S3 MinIO",
+        )
+
+
+# ---------------------------------------------------------------------------
 # List & Detail (kept after static routes)
 # ---------------------------------------------------------------------------
 
@@ -1076,6 +1446,7 @@ async def list_service_fees(
     year: int = Query(..., ge=2000, le=2100),
     period: Optional[str] = Query(None),
     classification: Optional[str] = Query(None),
+    paymentDate: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=200),
@@ -1085,6 +1456,8 @@ async def list_service_fees(
     query: Dict[str, Any] = {"year": year}
     if period:
         query["$or"] = [{"payrollPeriod": period}, {"effectivePeriod": period}]
+    if paymentDate:
+        query["paymentDate"] = paymentDate.strip()
     if classification == "HOAN":
         query["releaseKpi"] = {"$gt": 0}
     elif classification == "HOLD":

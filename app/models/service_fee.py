@@ -162,6 +162,7 @@ class HoldAllocationItem(BaseModel):
     releasePeriod: str
     sourceFeeId: str
     amount: float
+    paymentDate: Optional[str] = None
 
 
 class HoldLedgerRecord(BaseModel):
@@ -171,6 +172,7 @@ class HoldLedgerRecord(BaseModel):
     taxCode: str = ""
     contractFee: float = 0.0
     holdPeriod: str
+    paymentDate: Optional[str] = None
     holdAmount: float = 0.0
     releasedAmount: float = 0.0
     remainingAmount: float = 0.0

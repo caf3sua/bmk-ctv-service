@@ -246,6 +246,7 @@ def run_split_engine(
                 "taxCode": src.get("taxCode", ""),
                 "contractFee": contract_fee,
                 "holdPeriod": eff_period,
+                "paymentDate": src.get("paymentDate"),
                 "holdAmount": round(hold_kpi),
                 "releasedAmount": 0.0,
                 "remainingAmount": round(hold_kpi),
@@ -297,6 +298,7 @@ def run_split_engine(
                     "releasePeriod": eff_period,
                     "sourceFeeId": src_id,
                     "amount": matched,
+                    "paymentDate": src.get("paymentDate"),
                 })
 
                 to_allocate = round(to_allocate - matched)

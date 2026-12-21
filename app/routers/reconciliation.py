@@ -1868,7 +1868,6 @@ async def import_hr_tpbank_contracts(
             )
         else:
             created_count += 1
-            existing_codes.add(employee_code)
             new_doc = {
                 "_id": employee_code,
                 "employeeCode": employee_code,
@@ -1900,6 +1899,7 @@ async def import_hr_tpbank_contracts(
                 "createdAt": now,
                 "updatedAt": now,
             }
+            existing_docs[employee_code] = new_doc
             operations.append(
                 UpdateOne(
                     {"employeeCode": employee_code},
